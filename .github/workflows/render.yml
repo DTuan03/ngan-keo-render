@@ -1,0 +1,65 @@
+# Mẫu cách chạy của kho render công khai. scripts/render-cong-khai.mjs tự chép sang kho ấy, đừng bấm tay. Đoạn hình và video chỉ giữ 1 ngày.
+name: Render
+on:
+  workflow_dispatch:
+    inputs:
+      vao: { description: "File index.tsx của tập", required: true }
+      id: { description: "Mã composition", required: true }
+      khung: { description: "Tổng số khung", required: true }
+      may: { description: "Số máy", default: "20" }
+permissions:
+  contents: read
+jobs:
+  chia:
+    runs-on: ubuntu-latest
+    outputs: { m: "${{ steps.m.outputs.m }}" }
+    steps:
+      - id: m
+        env: { N: "${{ inputs.may }}" }
+        run: echo "m=$(node -p 'JSON.stringify([...Array(Number(process.env.N)).keys()])')" >> "$GITHUB_OUTPUT"
+  hinh:
+    needs: chia
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false # một máy trục trặc không hủy cả loạt; nó tự thử lại ở bước vẽ
+      matrix: { k: "${{ fromJson(needs.chia.outputs.m) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Vẽ đoạn ${{ matrix.k }}
+        env: { VAO: "${{ inputs.vao }}", ID: "${{ inputs.id }}", T: "${{ inputs.khung }}", N: "${{ inputs.may }}", K: "${{ matrix.k }}" }
+        # một thẻ mỗi máy: nhiều thẻ giành nhau thì khung chụp bị thiếu lớp
+        run: |
+          A=$(( K * T / N )); B=$(( (K + 1) * T / N - 1 )); echo "Khung $A đến $B"
+          set -o pipefail
+          # máy GitHub thỉnh thoảng mở Chrome quá 25 giây thì hỏng: thử lại tối đa 4 lần (31/12/2026)
+          for LAN in 1 2 3 4; do
+            # treo không báo lỗi thì cắt sau 8 phút rồi thử lại (đoạn thường xong dưới 4 phút, 01/01/2027)
+            if timeout -k 10 480 npx remotion render "$VAO" "$ID" "doan_$(printf %02d "$K").mp4" --muted --frames=$A-$B --crf=20 --concurrency=1 \
+              --browser-executable="$PWD/scripts/chrome-ve-xong.sh" --chrome-mode=chrome-for-testing --log=info 2>&1 | tr '\r' '\n' | awk 'NR%150==0 || /rror/'; then exit 0; fi
+            echo "Lần $LAN hỏng, thử lại"; pkill -f google-chrome || true; sleep 5
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with: { name: "doan-${{ matrix.k }}", path: "doan_*.mp4", retention-days: 1, if-no-files-found: error }
+  noi:
+    needs: hinh
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: "doan-*", merge-multiple: true, path: doan }
+      - name: Nối các đoạn, ghép tiếng nếu có
+        env: { T: "${{ inputs.khung }}", N: "${{ inputs.may }}" }
+        run: |
+          command -v ffmpeg || { sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg; }
+          [ "$(ls doan | wc -l)" = "$N" ]
+          ls doan | sort | sed "s/^/file 'doan\//; s/$/'/" > ds.txt
+          if [ -f tieng.m4a ]; then TIENG=(-i tieng.m4a -map 0:v -map 1:a -c:a copy -t "$(node -p "$T/30")"); else TIENG=(); fi
+          ffmpeg -v error -y -f concat -safe 0 -i ds.txt "${TIENG[@]}" -c:v copy -movflags +faststart video.mp4
+          ffprobe -v error -show_entries format=duration,size -of compact video.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: video, path: video.mp4, retention-days: 1, if-no-files-found: error }
